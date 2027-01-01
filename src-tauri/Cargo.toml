@@ -1,0 +1,20 @@
+[package]
+name = "battery-optimizer"
+version = "0.1.0"
+description = "Optimiseur de batterie portable sûr et réversible (Windows/macOS)"
+license = "MIT"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "battery_optimizer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+battery-core = { path = "../battery-core" }

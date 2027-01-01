@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capability par défaut : IPC minimal en lecture/écriture pour le tableau de bord",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

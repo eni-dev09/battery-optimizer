@@ -1,0 +1,9 @@
+[package]
+name = "battery-core"
+version = "0.1.0"
+edition = "2021"
+description = "Moteur pur et testable pour l'optimisation de la batterie portable"
+
+[lib]
+name = "battery_core"
+path = "src/lib.rs"

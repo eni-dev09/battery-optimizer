@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["battery-core", "src-tauri"]
+
+[profile.dev]
+incremental = false
+
+[profile.release]
+lto = true
+codegen-units = 1

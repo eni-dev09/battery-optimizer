@@ -1,0 +1,27 @@
+# Build et dépendances
+target/
+node_modules/
+dist/
+src-tauri/gen/
+
+# Journaux et fichiers temporaires
+*.log
+logs/
+*.jsonl
+
+# Secrets : clés de signature, tokens, environnements
+.env
+.env.*
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.keystore
+tauri.private.key*
+.tauri/
+*.token
+
+# Système
+.DS_Store
+Thumbs.db
