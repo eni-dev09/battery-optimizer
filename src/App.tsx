@@ -1,28 +1,43 @@
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useState } from "react";
 import {
   apply as applyCore,
   applyPowerTweaks,
+  getLiveActivity,
   getLogs,
   getSystemDetails,
-  getTopProcesses,
+  killProcessByName,
   relaunchAsAdmin,
   restorePowerSnapshot,
   rollback as rollbackCore,
   scan,
   setPowerScheme,
+  type LiveActivityDto,
   type LogEventDto,
-  type ProcessInfoDto,
   type StatusDto,
   type SystemDetailsDto,
 } from "./api";
 
 type Tab = "power" | "activity" | "logs";
 
+const BOOST_OPTIONS = [
+  { value: 0, label: "Désactivé (froid / silence)" },
+  { value: 1, label: "Activé" },
+  { value: 2, label: "Agressif (défaut)" },
+  { value: 3, label: "Efficace activé" },
+  { value: 4, label: "Efficace agressif" },
+];
+
 function formatDuration(minutes: number | null): string {
   if (minutes == null || minutes <= 0) return "—";
   const h = Math.floor(minutes / 60);
   const m = minutes % 60;
   return h > 0 ? `${h}h ${m.toString().padStart(2, "0")}` : `${m} min`;
+}
+
+function formatTimeout(minutes: number | null | undefined): string {
+  if (minutes == null) return "—";
+  return minutes === 0 ? "Jamais" : `${minutes} min`;
 }
 
 function formatDate(iso: string): string {
@@ -38,20 +53,23 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("power");
   const [status, setStatus] = useState<StatusDto | null>(null);
   const [details, setDetails] = useState<SystemDetailsDto | null>(null);
-  const [processes, setProcesses] = useState<ProcessInfoDto[] | null>(null);
+  const [live, setLive] = useState<LiveActivityDto | null>(null);
+  const [liveAuto, setLiveAuto] = useState(true);
   const [logs, setLogs] = useState<LogEventDto[] | null>(null);
   const [logFilter, setLogFilter] = useState("all");
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [killTarget, setKillTarget] = useState<string | null>(null);
 
-  // Valeurs éditables des réglages Windows
   const [dispAc, setDispAc] = useState(10);
   const [dispDc, setDispDc] = useState(5);
   const [sleepAc, setSleepAc] = useState(30);
   const [sleepDc, setSleepDc] = useState(10);
   const [cpuAc, setCpuAc] = useState(100);
   const [cpuDc, setCpuDc] = useState(80);
+  const [boostAc, setBoostAc] = useState(2);
+  const [boostDc, setBoostDc] = useState(3);
 
   const refreshAll = useCallback(async (keepNotice = false) => {
     setBusy(true);
@@ -66,6 +84,8 @@ export default function App() {
       if (d.current_values.sleep_dc_min != null) setSleepDc(d.current_values.sleep_dc_min);
       if (d.current_values.cpu_max_ac != null) setCpuAc(d.current_values.cpu_max_ac);
       if (d.current_values.cpu_max_dc != null) setCpuDc(d.current_values.cpu_max_dc);
+      if (d.current_values.boost_ac != null) setBoostAc(d.current_values.boost_ac);
+      if (d.current_values.boost_dc != null) setBoostDc(d.current_values.boost_dc);
     } catch (err) {
       setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -73,12 +93,30 @@ export default function App() {
     }
 
     getLogs(200).then(setLogs).catch(() => setLogs([]));
-    getTopProcesses().then(setProcesses).catch(() => setProcesses([]));
+    getLiveActivity().then(setLive).catch(() => null);
   }, []);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    const unlisten = listen("power-changed", () => {
+      void refreshAll(true);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [refreshAll]);
+
+  // Auto-refresh 3s quand l'onglet Activité est ouvert
+  useEffect(() => {
+    if (tab !== "activity" || !liveAuto) return;
+    const id = window.setInterval(() => {
+      getLiveActivity().then(setLive).catch(() => null);
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [tab, liveAuto]);
 
   const handleSwitchScheme = async (guid: string, name: string) => {
     setBusy(true);
@@ -104,13 +142,15 @@ export default function App() {
         sleepDcMin: sleepDc,
         cpuMaxAc: cpuAc,
         cpuMaxDc: cpuDc,
+        boostAc,
+        boostDc,
       });
       if ((status?.plan.actions.length ?? 0) > 0) {
         await applyCore().catch(() => null);
       }
       setNotice({
         kind: "ok",
-        text: "Paramètres d'alimentation appliqués. Sauvegarde enregistrée pour restauration.",
+        text: "Paramètres appliqués et journalisés. Sauvegarde persistante enregistrée.",
       });
       await refreshAll(true);
     } catch (err) {
@@ -126,6 +166,8 @@ export default function App() {
     setSleepDc(10);
     setCpuAc(90);
     setCpuDc(75);
+    setBoostAc(3);
+    setBoostDc(0);
   };
 
   const handleRestore = async () => {
@@ -142,6 +184,20 @@ export default function App() {
     }
   };
 
+  const handleKillConfirm = async () => {
+    if (!killTarget) return;
+    const name = killTarget;
+    setKillTarget(null);
+    try {
+      await killProcessByName(name);
+      setNotice({ kind: "ok", text: `Processus arrêté : ${name}` });
+      getLiveActivity().then(setLive).catch(() => null);
+      getLogs(200).then(setLogs).catch(() => null);
+    } catch (err) {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
   const handleElevate = async () => {
     try {
       await relaunchAsAdmin();
@@ -151,6 +207,7 @@ export default function App() {
   };
 
   const cv = details?.current_values;
+  const hw = details?.battery_hw;
   const visibleLogs = (logs ?? []).filter(
     (l) => logFilter === "all" || l.result === logFilter || l.level === logFilter,
   );
@@ -207,6 +264,12 @@ export default function App() {
             </strong>
           </div>
           <div className="sys-line">
+            <span>RAM utilisée</span>
+            <strong>
+              {details ? `${details.ram_used_gb.toFixed(1)} / ${details.ram_total_gb.toFixed(0)} Go` : "—"}
+            </strong>
+          </div>
+          <div className="sys-line">
             <span>Privilèges</span>
             <strong>{details?.is_elevated ? "Administrateur" : "Standard"}</strong>
           </div>
@@ -235,8 +298,17 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             {details?.can_restore && (
-              <button className="btn btn-outline" onClick={() => void handleRestore()} disabled={busy}>
-                Restaurer l’initial
+              <button
+                className="btn btn-outline"
+                onClick={() => void handleRestore()}
+                disabled={busy}
+                title={
+                  details.backup_scheme_name
+                    ? `Revenir à : ${details.backup_scheme_name}`
+                    : "Restaurer l'état initial"
+                }
+              >
+                Restaurer ({details.backup_scheme_name ?? "initial"})
               </button>
             )}
             <button className="btn btn-outline" onClick={() => void refreshAll()} disabled={busy}>
@@ -256,30 +328,13 @@ export default function App() {
             <section className="kpi-row">
               <div className="panel kpi">
                 <span className="kpi-label">Extinction écran</span>
-                <strong className="kpi-val">
-                  {cv?.display_ac_min != null ? `${cv.display_ac_min} min` : "—"}
-                </strong>
-                <span className="kpi-sub">
-                  Batterie : {cv?.display_dc_min != null ? `${cv.display_dc_min} min` : "—"}
-                </span>
+                <strong className="kpi-val">{formatTimeout(cv?.display_ac_min)}</strong>
+                <span className="kpi-sub">Batterie : {formatTimeout(cv?.display_dc_min)}</span>
               </div>
               <div className="panel kpi">
                 <span className="kpi-label">Mise en veille</span>
-                <strong className="kpi-val">
-                  {cv?.sleep_ac_min != null
-                    ? cv.sleep_ac_min === 0
-                      ? "Jamais"
-                      : `${cv.sleep_ac_min} min`
-                    : "—"}
-                </strong>
-                <span className="kpi-sub">
-                  Batterie :{" "}
-                  {cv?.sleep_dc_min != null
-                    ? cv.sleep_dc_min === 0
-                      ? "Jamais"
-                      : `${cv.sleep_dc_min} min`
-                    : "—"}
-                </span>
+                <strong className="kpi-val">{formatTimeout(cv?.sleep_ac_min)}</strong>
+                <span className="kpi-sub">Batterie : {formatTimeout(cv?.sleep_dc_min)}</span>
               </div>
               <div className="panel kpi">
                 <span className="kpi-label">CPU Min / Max (Secteur)</span>
@@ -291,9 +346,19 @@ export default function App() {
                 </span>
               </div>
               <div className="panel kpi">
-                <span className="kpi-label">Blocages veille</span>
-                <strong className="kpi-val">{details?.sleep_blockers.length ?? 0}</strong>
-                <span className="kpi-sub">requête(s) active(s)</span>
+                <span className="kpi-label">
+                  {hw ? "Santé batterie" : "Blocages veille"}
+                </span>
+                <strong className="kpi-val">
+                  {hw
+                    ? `${hw.health_percent ?? "—"}%`
+                    : (details?.sleep_blockers.length ?? 0)}
+                </strong>
+                <span className="kpi-sub">
+                  {hw
+                    ? `${hw.full_charge_mwh ?? "?"}/${hw.design_capacity_mwh ?? "?"} mWh · ${hw.cycle_count ?? "?"} cycles`
+                    : "requête(s) active(s)"}
+                </span>
               </div>
             </section>
 
@@ -339,20 +404,20 @@ export default function App() {
 
                 <div className="form-grid">
                   <label className="field">
-                    <span>Écran secteur (min)</span>
+                    <span>Écran secteur (min, 0=jamais)</span>
                     <input
                       type="number"
-                      min={1}
+                      min={0}
                       max={240}
                       value={dispAc}
                       onChange={(e) => setDispAc(Number(e.target.value))}
                     />
                   </label>
                   <label className="field">
-                    <span>Écran batterie (min)</span>
+                    <span>Écran batterie (min, 0=jamais)</span>
                     <input
                       type="number"
-                      min={1}
+                      min={0}
                       max={240}
                       value={dispDc}
                       onChange={(e) => setDispDc(Number(e.target.value))}
@@ -398,6 +463,34 @@ export default function App() {
                       onChange={(e) => setCpuDc(Number(e.target.value))}
                     />
                   </label>
+                  <label className="field">
+                    <span>Turbo Boost secteur</span>
+                    <select
+                      className="select"
+                      value={boostAc}
+                      onChange={(e) => setBoostAc(Number(e.target.value))}
+                    >
+                      {BOOST_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>Turbo Boost batterie</span>
+                    <select
+                      className="select"
+                      value={boostDc}
+                      onChange={(e) => setBoostDc(Number(e.target.value))}
+                    >
+                      {BOOST_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 </div>
 
                 <div className="panel-foot">
@@ -416,13 +509,43 @@ export default function App() {
 
         {tab === "activity" && (
           <div className="content-stack">
+            <section className="kpi-row">
+              <div className="panel kpi">
+                <span className="kpi-label">Charge CPU globale</span>
+                <strong className="kpi-val">{live ? `${live.total_cpu_percent.toFixed(1)} %` : "—"}</strong>
+                <span className="kpi-sub">{liveAuto ? "Live · 3 s" : "En pause"}</span>
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">Mémoire RAM</span>
+                <strong className="kpi-val">
+                  {live ? `${live.ram_used_gb.toFixed(1)} / ${live.ram_total_gb.toFixed(0)} Go` : "—"}
+                </strong>
+                <span className="kpi-sub">{live ? `${live.ram_percent} % utilisés` : "—"}</span>
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">Blocages veille</span>
+                <strong className="kpi-val">{details?.sleep_blockers.length ?? 0}</strong>
+                <span className="kpi-sub">requête(s) active(s)</span>
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">Mesure automatique</span>
+                <button
+                  className="btn btn-sm"
+                  style={{ marginTop: 6 }}
+                  onClick={() => setLiveAuto((v) => !v)}
+                >
+                  {liveAuto ? "Mettre en pause" : "Reprendre (3 s)"}
+                </button>
+              </div>
+            </section>
+
             <div className="panel">
               <div className="panel-head">
                 <h2>Processus actifs (regroupés par application)</h2>
               </div>
-              {processes === null ? (
+              {!live ? (
                 <p className="muted">Mesure en cours…</p>
-              ) : processes.length === 0 ? (
+              ) : live.processes.length === 0 ? (
                 <p className="muted">Aucune donnée processus disponible.</p>
               ) : (
                 <table className="data-table">
@@ -432,10 +555,11 @@ export default function App() {
                       <th>Instances</th>
                       <th>CPU temps réel</th>
                       <th>Mémoire RAM</th>
+                      <th></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {processes.map((p) => (
+                    {live.processes.map((p) => (
                       <tr key={p.name}>
                         <td>
                           <strong>{p.name}</strong>
@@ -443,6 +567,14 @@ export default function App() {
                         <td className="num">{p.count}</td>
                         <td className="num">{p.cpu_percent.toFixed(1)} %</td>
                         <td className="num">{formatMem(p.memory_mb)}</td>
+                        <td style={{ textAlign: "right" }}>
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => setKillTarget(p.name)}
+                          >
+                            Terminer
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -493,7 +625,7 @@ export default function App() {
                   <tr>
                     <th>Date</th>
                     <th>Événement</th>
-                    <th>Détail</th>
+                    <th>Avant → Après</th>
                     <th>Résultat</th>
                   </tr>
                 </thead>
@@ -502,7 +634,13 @@ export default function App() {
                     <tr key={`${l.timestamp}-${idx}`}>
                       <td className="num">{formatDate(l.timestamp)}</td>
                       <td>{l.event}</td>
-                      <td>{l.action_id ? `${l.action_id} · ${l.key ?? ""}` : "—"}</td>
+                      <td>
+                        {l.before || l.after
+                          ? `${l.before ?? "—"} → ${l.after ?? "—"}`
+                          : l.action_id
+                            ? `${l.action_id} · ${l.key ?? ""}`
+                            : "—"}
+                      </td>
                       <td>{l.error ? `${l.result} (${l.error})` : l.result}</td>
                     </tr>
                   ))}
@@ -512,6 +650,30 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {killTarget && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setKillTarget(null)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>Terminer {killTarget} ?</h2>
+            <p className="muted">
+              Toutes les instances de <strong>{killTarget}</strong> seront fermées immédiatement.
+            </p>
+            <div className="modal-actions">
+              <button className="btn btn-outline" onClick={() => setKillTarget(null)}>
+                Annuler
+              </button>
+              <button className="btn btn-primary" onClick={() => void handleKillConfirm()}>
+                Terminer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

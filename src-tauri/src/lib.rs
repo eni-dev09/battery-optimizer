@@ -1,3 +1,4 @@
+mod tray;
 mod diagnostics;
 pub mod commands;
 pub mod journal;
@@ -12,7 +13,14 @@ pub fn run() {
         .setup(|app| {
             let journal_dir = app.path().app_data_dir()?.join("logs");
             app.manage(AppState::new(journal_dir));
-            Ok(())
+    	    	tray::setup_tray(app)?;
+    		Ok(())
+	})
+	.on_window_event(|window, event| {
+   			 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        			let _ = window.hide();
+        			api.prevent_close();
+			}
         })
         .invoke_handler(tauri::generate_handler![
             commands::scan,
@@ -20,9 +28,9 @@ pub fn run() {
             commands::rollback,
             commands::get_logs,
 	    diagnostics::get_system_details,
-	    diagnostics::get_top_processes,
+	    diagnostics::get_live_activity,
+            diagnostics::kill_process_by_name,
 	    diagnostics::get_system_details,
-            diagnostics::get_top_processes,
             diagnostics::set_power_scheme,
             diagnostics::apply_power_tweaks,
             diagnostics::restore_power_snapshot,

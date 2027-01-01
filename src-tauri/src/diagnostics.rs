@@ -1,6 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PowerSchemeDto {
@@ -9,7 +14,7 @@ pub struct PowerSchemeDto {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PowerValuesDto {
     pub display_ac_min: Option<u32>,
     pub display_dc_min: Option<u32>,
@@ -19,6 +24,18 @@ pub struct PowerValuesDto {
     pub cpu_max_ac: Option<u32>,
     pub cpu_min_dc: Option<u32>,
     pub cpu_max_dc: Option<u32>,
+    pub boost_ac: Option<u32>,
+    pub boost_dc: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatteryHardwareDto {
+    pub model: Option<String>,
+    pub manufacturer: Option<String>,
+    pub design_capacity_mwh: Option<u32>,
+    pub full_charge_mwh: Option<u32>,
+    pub health_percent: Option<u8>,
+    pub cycle_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +45,7 @@ pub struct SystemDetailsDto {
     pub on_ac: Option<bool>,
     pub remaining_minutes: Option<u32>,
     pub battery_saver_active: bool,
+    pub battery_hw: Option<BatteryHardwareDto>,
     pub active_scheme: Option<String>,
     pub active_scheme_guid: Option<String>,
     pub schemes: Vec<PowerSchemeDto>,
@@ -35,6 +53,10 @@ pub struct SystemDetailsDto {
     pub sleep_blockers: Vec<String>,
     pub is_elevated: bool,
     pub can_restore: bool,
+    pub backup_scheme_name: Option<String>,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_percent: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,16 +67,164 @@ pub struct ProcessInfoDto {
     pub memory_mb: u32,
 }
 
-#[derive(Debug, Clone)]
-struct PowerBackup {
-    scheme_guid: String,
-    values: PowerValuesDto,
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveActivityDto {
+    pub total_cpu_percent: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub ram_percent: u32,
+    pub processes: Vec<ProcessInfoDto>,
 }
 
-static BACKUP: OnceLock<Mutex<Option<PowerBackup>>> = OnceLock::new();
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PowerBackup {
+    scheme_guid: String,
+    scheme_name: String,
+    values: PowerValuesDto,
+    saved_at: String,
+}
 
-fn backup_store() -> &'static Mutex<Option<PowerBackup>> {
-    BACKUP.get_or_init(|| Mutex::new(None))
+#[derive(Serialize)]
+struct JournalEntry<'a> {
+    timestamp: String,
+    level: &'a str,
+    event: &'a str,
+    platform: &'a str,
+    action_id: Option<&'a str>,
+    key: Option<&'a str>,
+    before: Option<String>,
+    after: Option<String>,
+    result: &'a str,
+    duration_ms: u64,
+    error: Option<String>,
+}
+
+static BACKUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn backup_mutex() -> &'static Mutex<()> {
+    BACKUP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn now_rfc3339_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+fn backup_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("power_backup.json"))
+}
+
+fn read_backup(app: &AppHandle) -> Option<PowerBackup> {
+    let _guard = backup_mutex().lock().ok()?;
+    let path = backup_path(app)?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_journal(
+    app: &AppHandle,
+    event: &str,
+    action_id: Option<&str>,
+    key: Option<&str>,
+    before: Option<String>,
+    after: Option<String>,
+    result: &str,
+    duration_ms: u64,
+    error: Option<String>,
+) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let logs_dir = dir.join("logs");
+    if fs::create_dir_all(&logs_dir).is_err() {
+        return;
+    }
+    let path = logs_dir.join("journal.jsonl");
+    let level = if error.is_some() { "error" } else { "info" };
+    let platform = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+
+    let entry = JournalEntry {
+        timestamp: now_rfc3339_utc(),
+        level,
+        event,
+        platform,
+        action_id,
+        key,
+        before,
+        after,
+        result,
+        duration_ms,
+        error,
+    };
+
+    if let Ok(line) = serde_json::to_string(&entry) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decode_cp850(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x00..=0x7F => b as char,
+            0x80 => 'Ç',
+            0x81 => 'ü',
+            0x82 => 'é',
+            0x83 => 'â',
+            0x84 => 'ä',
+            0x85 => 'à',
+            0x87 => 'ç',
+            0x88 => 'ê',
+            0x89 => 'ë',
+            0x8A => 'è',
+            0x8B => 'ï',
+            0x8C => 'î',
+            0x8E => 'Ä',
+            0x90 => 'É',
+            0x93 => 'ô',
+            0x94 => 'ö',
+            0x96 => 'û',
+            0x97 => 'ù',
+            0x99 => 'Ö',
+            0x9A => 'Ü',
+            0xB7 => 'À',
+            0xD4 => 'È',
+            _ => ' ',
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -79,6 +249,7 @@ mod win {
     const SUB_CPU: &str = "54533251-82be-4824-96c1-47b60b740d00";
     const SET_CPU_MIN: &str = "893dee8e-2bef-41e0-89c6-b55d0929964c";
     const SET_CPU_MAX: &str = "bc5038f7-23e0-4960-96da-33abaf5931ec";
+    const SET_CPU_BOOST: &str = "be337238-0d82-4146-a960-4f3749d470c7";
 
     #[repr(C)]
     struct SystemPowerStatus {
@@ -90,12 +261,47 @@ mod win {
         battery_full_life_time: u32,
     }
 
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_ext_virtual: u64,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatus) -> i32;
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
     }
 
-    pub fn read_details() -> SystemDetailsDto {
+    pub fn read_ram() -> (f32, f32, u32) {
+        let mut mem = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_ext_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut mem as *mut MemoryStatusEx) } == 0 {
+            return (0.0, 0.0, 0);
+        }
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let total = (mem.ull_total_phys as f64 / gib) as f32;
+        let used = ((mem.ull_total_phys.saturating_sub(mem.ull_avail_phys)) as f64 / gib) as f32;
+        (used, total, mem.dw_memory_load)
+    }
+
+    pub fn read_details(app: &AppHandle) -> SystemDetailsDto {
         let mut s = SystemPowerStatus {
             ac_line_status: 255,
             battery_flag: 255,
@@ -135,11 +341,13 @@ mod win {
         let active = schemes.iter().find(|sc| sc.active);
         let active_scheme = active.map(|sc| sc.name.clone());
         let active_scheme_guid = active.map(|sc| sc.guid.clone());
-
-        let can_restore = backup_store()
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
+        let saved = read_backup(app);
+        let (ram_used_gb, ram_total_gb, ram_percent) = read_ram();
+        let battery_hw = if battery_present {
+            read_battery_report_xml()
+        } else {
+            None
+        };
 
         SystemDetailsDto {
             battery_present,
@@ -147,14 +355,68 @@ mod win {
             on_ac,
             remaining_minutes,
             battery_saver_active,
+            battery_hw,
             active_scheme,
             active_scheme_guid,
             schemes,
             current_values: read_current_values(),
             sleep_blockers: read_sleep_blockers(),
             is_elevated: check_elevated(),
-            can_restore,
+            can_restore: saved.is_some(),
+            backup_scheme_name: saved.map(|b| b.scheme_name),
+            ram_used_gb,
+            ram_total_gb,
+            ram_percent,
         }
+    }
+
+    fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = xml.find(&open)? + open.len();
+        let end = xml[start..].find(&close)? + start;
+        let val = xml[start..end].trim();
+        (!val.is_empty()).then(|| val.to_string())
+    }
+
+    fn read_battery_report_xml() -> Option<BatteryHardwareDto> {
+        let out_path = std::env::temp_dir().join("bo_battery_report.xml");
+        let out_str = out_path.to_string_lossy().to_string();
+        let ok = hidden_cmd("powercfg")
+            .args(["/batteryreport", "/xml", "/output", &out_str])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+        let xml = fs::read_to_string(&out_path).ok();
+        let _ = fs::remove_file(&out_path);
+        let xml = xml?;
+
+        let section = xml
+            .find("<Batteries>")
+            .and_then(|s| xml[s..].find("</Batteries>").map(|e| &xml[s..s + e]))
+            .unwrap_or(&xml);
+
+        let model = extract_xml_tag(section, "Name");
+        let manufacturer = extract_xml_tag(section, "Manufacturer");
+        let design = extract_xml_tag(section, "DesignCapacity").and_then(|v| v.parse::<u32>().ok());
+        let full = extract_xml_tag(section, "FullChargeCapacity").and_then(|v| v.parse::<u32>().ok());
+        let cycles = extract_xml_tag(section, "CycleCount").and_then(|v| v.parse::<u32>().ok());
+        let health = match (design, full) {
+            (Some(d), Some(f)) if d > 0 => Some(((f as f64 / d as f64) * 100.0).round().clamp(0.0, 100.0) as u8),
+            _ => None,
+        };
+
+        Some(BatteryHardwareDto {
+            model,
+            manufacturer,
+            design_capacity_mwh: design,
+            full_charge_mwh: full,
+            health_percent: health,
+            cycle_count: cycles,
+        })
     }
 
     fn extract_guid(line: &str) -> Option<String> {
@@ -174,7 +436,7 @@ mod win {
         if !out.status.success() {
             return Vec::new();
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = decode_cp850(&out.stdout);
         let mut schemes = Vec::new();
         for line in text.lines() {
             if let Some(guid) = extract_guid(line) {
@@ -191,18 +453,20 @@ mod win {
     }
 
     fn read_current_values() -> PowerValuesDto {
+        // /qh lit aussi les réglages masqués (ex: CPU Max ou Turbo Boost sur Razer Cortex)
         let text = hidden_cmd("powercfg")
-            .args(["/q", "SCHEME_CURRENT"])
+            .args(["/qh", "SCHEME_CURRENT"])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .map(|o| decode_cp850(&o.stdout))
             .unwrap_or_default();
 
         let (disp_ac, disp_dc) = parse_setting_pair(&text, SET_DISPLAY);
         let (sleep_ac, sleep_dc) = parse_setting_pair(&text, SET_SLEEP);
         let (cpu_min_ac, cpu_min_dc) = parse_setting_pair(&text, SET_CPU_MIN);
         let (cpu_max_ac, cpu_max_dc) = parse_setting_pair(&text, SET_CPU_MAX);
+        let (boost_ac, boost_dc) = parse_setting_pair(&text, SET_CPU_BOOST);
 
         PowerValuesDto {
             display_ac_min: disp_ac.map(|s| s / 60),
@@ -213,6 +477,8 @@ mod win {
             cpu_max_ac,
             cpu_min_dc,
             cpu_max_dc,
+            boost_ac,
+            boost_dc,
         }
     }
 
@@ -233,9 +499,7 @@ mod win {
                 break;
             }
             if let Some(idx) = trimmed.rfind("0x") {
-                let hex_part = trimmed[idx + 2..]
-                    .trim()
-                    .trim_start_matches('0');
+                let hex_part = trimmed[idx + 2..].trim().trim_start_matches('0');
                 let parsed = if hex_part.is_empty() {
                     Some(0)
                 } else {
@@ -262,7 +526,7 @@ mod win {
         if !out.status.success() {
             return Vec::new();
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = decode_cp850(&out.stdout);
         let mut blockers = Vec::new();
         for line in text.lines() {
             let trimmed = line.trim();
@@ -281,50 +545,132 @@ mod win {
             .unwrap_or(false)
     }
 
-    fn ensure_backup() {
-        if let Ok(mut guard) = backup_store().lock() {
-            if guard.is_none() {
-                let schemes = read_schemes();
-                if let Some(active) = schemes.into_iter().find(|s| s.active) {
-                    *guard = Some(PowerBackup {
-                        scheme_guid: active.guid,
-                        values: read_current_values(),
-                    });
-                }
+    fn ensure_backup_on_disk(app: &AppHandle) -> Option<(String, PowerValuesDto)> {
+        let _guard = backup_mutex().lock().ok()?;
+        let path = backup_path(app)?;
+        let schemes = read_schemes();
+        let active = schemes.into_iter().find(|s| s.active)?;
+        let current_vals = read_current_values();
+
+        if !path.exists() {
+            let backup = PowerBackup {
+                scheme_guid: active.guid.clone(),
+                scheme_name: active.name.clone(),
+                values: current_vals.clone(),
+                saved_at: now_rfc3339_utc(),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&backup) {
+                let _ = fs::write(&path, json);
             }
         }
+        Some((active.name, current_vals))
     }
 
-    pub fn set_scheme(guid: &str) -> Result<(), String> {
+    pub fn set_scheme(app: &AppHandle, guid: &str) -> Result<(), String> {
+        let t0 = Instant::now();
         if extract_guid(guid).is_none() {
             return Err("GUID de schéma invalide.".into());
         }
-        ensure_backup();
+        let schemes = read_schemes();
+        let before_name = schemes
+            .iter()
+            .find(|s| s.active)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "inconnu".into());
+        let after_name = schemes
+            .iter()
+            .find(|s| s.guid.eq_ignore_ascii_case(guid))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| guid.to_string());
+
+        let _ = ensure_backup_on_disk(app);
+
         let out = hidden_cmd("powercfg")
             .args(["/setactive", guid])
             .output()
             .map_err(|e| format!("Erreur powercfg : {e}"))?;
+
+        let ms = t0.elapsed().as_millis() as u64;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            let msg = decode_cp850(&out.stderr).trim().to_string();
+            write_journal(
+                app,
+                "power_scheme",
+                Some("scheme"),
+                Some("active_scheme"),
+                Some(before_name),
+                Some(after_name),
+                "failed",
+                ms,
+                Some(msg.clone()),
+            );
+            return Err(msg);
         }
+
+        write_journal(
+            app,
+            "power_scheme",
+            Some("scheme"),
+            Some("active_scheme"),
+            Some(before_name),
+            Some(after_name),
+            "applied",
+            ms,
+            None,
+        );
         Ok(())
     }
 
     pub fn apply_tweaks(
+        app: &AppHandle,
         display_ac_min: u32,
         display_dc_min: u32,
         sleep_ac_min: u32,
         sleep_dc_min: u32,
         cpu_max_ac: u32,
         cpu_max_dc: u32,
+        boost_ac: u32,
+        boost_dc: u32,
     ) -> Result<(), String> {
-        ensure_backup();
-        let disp_ac_s = (display_ac_min.min(240) * 60).to_string();
-        let disp_dc_s = (display_dc_min.min(240) * 60).to_string();
-        let sleep_ac_s = (sleep_ac_min.min(480) * 60).to_string();
-        let sleep_dc_s = (sleep_dc_min.min(480) * 60).to_string();
-        let cpu_ac = cpu_max_ac.clamp(30, 100).to_string();
-        let cpu_dc = cpu_max_dc.clamp(30, 100).to_string();
+        let t0 = Instant::now();
+        let before_vals = ensure_backup_on_disk(app).map(|(_, v)| v);
+        let before_summary = before_vals
+            .map(|v| {
+                format!(
+                    "écran {}/{}m, veille {}/{}m, CPU {}/{}%, boost {}/{}",
+                    v.display_ac_min.unwrap_or(0),
+                    v.display_dc_min.unwrap_or(0),
+                    v.sleep_ac_min.unwrap_or(0),
+                    v.sleep_dc_min.unwrap_or(0),
+                    v.cpu_max_ac.unwrap_or(100),
+                    v.cpu_max_dc.unwrap_or(100),
+                    v.boost_ac.unwrap_or(2),
+                    v.boost_dc.unwrap_or(2)
+                )
+            })
+            .unwrap_or_else(|| "—".into());
+
+        let disp_ac = display_ac_min.min(240);
+        let disp_dc = display_dc_min.min(240);
+        let sleep_ac = sleep_ac_min.min(480);
+        let sleep_dc = sleep_dc_min.min(480);
+        let cpu_ac_v = cpu_max_ac.clamp(30, 100);
+        let cpu_dc_v = cpu_max_dc.clamp(30, 100);
+        let b_ac_v = boost_ac.min(6);
+        let b_dc_v = boost_dc.min(6);
+
+        let after_summary = format!(
+            "écran {disp_ac}/{disp_dc}m, veille {sleep_ac}/{sleep_dc}m, CPU {cpu_ac_v}/{cpu_dc_v}%, boost {b_ac_v}/{b_dc_v}"
+        );
+
+        let disp_ac_s = (disp_ac * 60).to_string();
+        let disp_dc_s = (disp_dc * 60).to_string();
+        let sleep_ac_s = (sleep_ac * 60).to_string();
+        let sleep_dc_s = (sleep_dc * 60).to_string();
+        let cpu_ac = cpu_ac_v.to_string();
+        let cpu_dc = cpu_dc_v.to_string();
+        let b_ac = b_ac_v.to_string();
+        let b_dc = b_dc_v.to_string();
 
         let cmds: Vec<[&str; 5]> = vec![
             ["/setacvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &disp_ac_s],
@@ -333,6 +679,8 @@ mod win {
             ["/setdcvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sleep_dc_s],
             ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_ac],
             ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_dc],
+            ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_ac],
+            ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_dc],
         ];
 
         for args in cmds {
@@ -341,34 +689,76 @@ mod win {
                 .output()
                 .map_err(|e| format!("Erreur powercfg : {e}"))?;
             if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(if err.is_empty() {
+                let err = decode_cp850(&out.stderr).trim().to_string();
+                let msg = if err.is_empty() {
                     "Échec de modification (droits administrateur requis ?)".into()
                 } else {
                     err
-                });
+                };
+                write_journal(
+                    app,
+                    "power_tweaks",
+                    Some("tweaks"),
+                    Some("powercfg"),
+                    Some(before_summary),
+                    Some(after_summary),
+                    "failed",
+                    t0.elapsed().as_millis() as u64,
+                    Some(msg.clone()),
+                );
+                return Err(msg);
             }
         }
 
         let _ = hidden_cmd("powercfg")
             .args(["/setactive", "SCHEME_CURRENT"])
             .output();
+
+        write_journal(
+            app,
+            "power_tweaks",
+            Some("tweaks"),
+            Some("powercfg"),
+            Some(before_summary),
+            Some(after_summary),
+            "applied",
+            t0.elapsed().as_millis() as u64,
+            None,
+        );
         Ok(())
     }
 
-    pub fn restore_backup() -> Result<(), String> {
-        let backup = backup_store()
-            .lock()
-            .map_err(|_| "Verrou interne invalide".to_string())?
-            .take()
-            .ok_or_else(|| "Aucune sauvegarde disponible pour cette session.".to_string())?;
+    pub fn restore_backup(app: &AppHandle) -> Result<(), String> {
+        let t0 = Instant::now();
+        let backup = {
+            let _guard = backup_mutex()
+                .lock()
+                .map_err(|_| "Verrou interne invalide".to_string())?;
+            let path = backup_path(app).ok_or_else(|| "Dossier données introuvable".to_string())?;
+            let raw = fs::read_to_string(&path)
+                .map_err(|_| "Aucune sauvegarde disponible sur disque.".to_string())?;
+            serde_json::from_str::<PowerBackup>(&raw)
+                .map_err(|_| "Fichier de sauvegarde corrompu.".to_string())?
+        };
 
         let out = hidden_cmd("powercfg")
             .args(["/setactive", &backup.scheme_guid])
             .output()
             .map_err(|e| format!("Erreur restauration schéma : {e}"))?;
         if !out.status.success() {
-            return Err("Impossible de restaurer le schéma d'origine.".into());
+            let msg = "Impossible de restaurer le schéma d'origine.".to_string();
+            write_journal(
+                app,
+                "power_restore",
+                Some("restore"),
+                Some("active_scheme"),
+                None,
+                Some(backup.scheme_name),
+                "failed",
+                t0.elapsed().as_millis() as u64,
+                Some(msg.clone()),
+            );
+            return Err(msg);
         }
 
         let v = backup.values;
@@ -398,17 +788,46 @@ mod win {
             for args in cmds {
                 let _ = hidden_cmd("powercfg").args(args).output();
             }
+            if let (Some(ba), Some(bd)) = (v.boost_ac, v.boost_dc) {
+                let ba_s = ba.to_string();
+                let bd_s = bd.to_string();
+                let _ = hidden_cmd("powercfg")
+                    .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &ba_s])
+                    .output();
+                let _ = hidden_cmd("powercfg")
+                    .args(["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &bd_s])
+                    .output();
+            }
             let _ = hidden_cmd("powercfg")
                 .args(["/setactive", "SCHEME_CURRENT"])
                 .output();
         }
+
+        if let Ok(_guard) = backup_mutex().lock() {
+            if let Some(path) = backup_path(app) {
+                let _ = fs::remove_file(path);
+            }
+        }
+
+        write_journal(
+            app,
+            "power_restore",
+            Some("restore"),
+            Some("active_scheme"),
+            None,
+            Some(backup.scheme_name),
+            "rolled_back",
+            t0.elapsed().as_millis() as u64,
+            None,
+        );
         Ok(())
     }
 
-    pub fn read_top_processes() -> Vec<ProcessInfoDto> {
+    pub fn read_live_activity() -> LiveActivityDto {
+        let (ram_used_gb, ram_total_gb, ram_percent) = read_ram();
         let script = r#"
 $cores = [Environment]::ProcessorCount
-Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
+$procs = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
   Where-Object { $_.Name -notin @('_Total', 'Idle') } |
   ForEach-Object {
     [PSCustomObject]@{
@@ -416,7 +835,9 @@ Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
       Cpu = [double]$_.PercentProcessorTime / $cores
       Mem = [double]$_.WorkingSetPrivate / 1MB
     }
-  } |
+  }
+$totalCpu = [math]::Round(($procs | Measure-Object Cpu -Sum).Sum, 1)
+$top = $procs |
   Group-Object BaseName |
   ForEach-Object {
     [PSCustomObject]@{
@@ -427,28 +848,54 @@ Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
     }
   } |
   Sort-Object Cpu, Mem -Descending |
-  Select-Object -First 8 |
-  ConvertTo-Json -Compress
+  Select-Object -First 8
+[PSCustomObject]@{ TotalCpu = $totalCpu; Top = $top } | ConvertTo-Json -Compress
 "#;
         let Ok(out) = hidden_cmd("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
         else {
-            return Vec::new();
+            return LiveActivityDto {
+                total_cpu_percent: 0.0,
+                ram_used_gb,
+                ram_total_gb,
+                ram_percent,
+                processes: Vec::new(),
+            };
         };
         if !out.status.success() {
-            return Vec::new();
+            return LiveActivityDto {
+                total_cpu_percent: 0.0,
+                ram_used_gb,
+                ram_total_gb,
+                ram_percent,
+                processes: Vec::new(),
+            };
         }
-        let raw = String::from_utf8_lossy(&out.stdout);
+        let raw = decode_cp850(&out.stdout);
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
-            return Vec::new();
+            return LiveActivityDto {
+                total_cpu_percent: 0.0,
+                ram_used_gb,
+                ram_total_gb,
+                ram_percent,
+                processes: Vec::new(),
+            };
         };
-        let items = match val {
-            serde_json::Value::Array(arr) => arr,
-            obj @ serde_json::Value::Object(_) => vec![obj],
-            _ => return Vec::new(),
+
+        let total_cpu = val
+            .get("TotalCpu")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0) as f32;
+
+        let items = match val.get("Top") {
+            Some(serde_json::Value::Array(arr)) => arr.clone(),
+            Some(obj @ serde_json::Value::Object(_)) => vec![obj.clone()],
+            _ => Vec::new(),
         };
-        items
+
+        let processes = items
             .into_iter()
             .filter_map(|item| {
                 let name = item.get("Name")?.as_str()?.to_string();
@@ -462,10 +909,83 @@ Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
                     memory_mb: mem,
                 })
             })
-            .collect()
+            .collect();
+
+        LiveActivityDto {
+            total_cpu_percent: total_cpu,
+            ram_used_gb,
+            ram_total_gb,
+            ram_percent,
+            processes,
+        }
     }
 
-    pub fn relaunch_elevated(app: tauri::AppHandle) -> Result<(), String> {
+    pub fn kill_process(app: &AppHandle, name: &str) -> Result<(), String> {
+        let t0 = Instant::now();
+        let clean = name.trim();
+        let lower = clean.to_ascii_lowercase();
+        let protected = [
+            "system",
+            "idle",
+            "csrss",
+            "wininit",
+            "winlogon",
+            "lsass",
+            "services",
+            "smss",
+            "svchost",
+            "dwm",
+            "explorer",
+            "memory compression",
+            "registry",
+        ];
+        if clean.is_empty() || protected.iter().any(|p| lower == *p || lower == format!("{p}.exe"))
+        {
+            return Err("Processus système protégé : arrêt refusé.".into());
+        }
+
+        let image = if lower.ends_with(".exe") {
+            clean.to_string()
+        } else {
+            format!("{clean}.exe")
+        };
+
+        let out = hidden_cmd("taskkill")
+            .args(["/IM", &image, "/F"])
+            .output()
+            .map_err(|e| format!("Erreur taskkill : {e}"))?;
+        let ms = t0.elapsed().as_millis() as u64;
+        if !out.status.success() {
+            let err = decode_cp850(&out.stderr).trim().to_string();
+            write_journal(
+                app,
+                "kill_process",
+                Some("process"),
+                Some(&image),
+                None,
+                None,
+                "failed",
+                ms,
+                Some(err.clone()),
+            );
+            return Err(err);
+        }
+
+        write_journal(
+            app,
+            "kill_process",
+            Some("process"),
+            Some(&image),
+            Some("actif".into()),
+            Some("arrêté".into()),
+            "applied",
+            ms,
+            None,
+        );
+        Ok(())
+    }
+
+    pub fn relaunch_elevated(app: AppHandle) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_str = exe.to_string_lossy().replace('\'', "''");
         let cmd = format!("Start-Process -FilePath '{}' -Verb RunAs", exe_str);
@@ -489,7 +1009,7 @@ mod unix {
         fn geteuid() -> u32;
     }
 
-    pub fn read_details() -> SystemDetailsDto {
+    pub fn read_details(_app: &AppHandle) -> SystemDetailsDto {
         let is_elevated = unsafe { geteuid() == 0 };
         SystemDetailsDto {
             battery_present: false,
@@ -497,6 +1017,7 @@ mod unix {
             on_ac: None,
             remaining_minutes: None,
             battery_saver_active: false,
+            battery_hw: None,
             active_scheme: None,
             active_scheme_guid: None,
             schemes: Vec::new(),
@@ -509,24 +1030,33 @@ mod unix {
                 cpu_max_ac: None,
                 cpu_min_dc: None,
                 cpu_max_dc: None,
+                boost_ac: None,
+                boost_dc: None,
             },
             sleep_blockers: Vec::new(),
             is_elevated,
             can_restore: false,
+            backup_scheme_name: None,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            ram_percent: 0,
         }
     }
 
-    pub fn read_top_processes() -> Vec<ProcessInfoDto> {
+    pub fn read_live_activity() -> LiveActivityDto {
         let Ok(out) = Command::new("ps")
             .args(["-eo", "comm,%cpu,rss", "--sort=-%cpu"])
             .output()
         else {
-            return Vec::new();
+            return LiveActivityDto {
+                total_cpu_percent: 0.0,
+                ram_used_gb: 0.0,
+                ram_total_gb: 0.0,
+                ram_percent: 0,
+                processes: Vec::new(),
+            };
         };
-        if !out.status.success() {
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&out.stdout)
+        let processes: Vec<ProcessInfoDto> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .skip(1)
             .take(8)
@@ -542,88 +1072,125 @@ mod unix {
                     memory_mb: rss_kb / 1024,
                 })
             })
-            .collect()
+            .collect();
+        LiveActivityDto {
+            total_cpu_percent: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            ram_percent: 0,
+            processes,
+        }
     }
 }
 
 #[tauri::command]
-pub fn get_system_details() -> SystemDetailsDto {
+pub fn get_system_details(app: AppHandle) -> SystemDetailsDto {
     #[cfg(target_os = "windows")]
     {
-        win::read_details()
+        win::read_details(&app)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        unix::read_details()
+        unix::read_details(&app)
     }
 }
 
 #[tauri::command]
-pub fn get_top_processes() -> Vec<ProcessInfoDto> {
+pub fn get_live_activity() -> LiveActivityDto {
     #[cfg(target_os = "windows")]
     {
-        win::read_top_processes()
+        win::read_live_activity()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        unix::read_top_processes()
+        unix::read_live_activity()
     }
 }
 
 #[tauri::command]
-pub fn set_power_scheme(guid: String) -> Result<(), String> {
+pub fn set_power_scheme(app: AppHandle, guid: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        win::set_scheme(&guid)
+        win::set_scheme(&app, &guid)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = guid;
+        let _ = (app, guid);
         Err("Non pris en charge sur cette plateforme.".into())
     }
 }
 
 #[tauri::command]
 pub fn apply_power_tweaks(
+    app: AppHandle,
     display_ac_min: u32,
     display_dc_min: u32,
     sleep_ac_min: u32,
     sleep_dc_min: u32,
     cpu_max_ac: u32,
     cpu_max_dc: u32,
+    boost_ac: u32,
+    boost_dc: u32,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         win::apply_tweaks(
+            &app,
             display_ac_min,
             display_dc_min,
             sleep_ac_min,
             sleep_dc_min,
             cpu_max_ac,
             cpu_max_dc,
+            boost_ac,
+            boost_dc,
         )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (display_ac_min, display_dc_min, sleep_ac_min, sleep_dc_min, cpu_max_ac, cpu_max_dc);
+        let _ = (
+            app,
+            display_ac_min,
+            display_dc_min,
+            sleep_ac_min,
+            sleep_dc_min,
+            cpu_max_ac,
+            cpu_max_dc,
+            boost_ac,
+            boost_dc,
+        );
         Err("Non pris en charge sur cette plateforme.".into())
     }
 }
 
 #[tauri::command]
-pub fn restore_power_snapshot() -> Result<(), String> {
+pub fn restore_power_snapshot(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        win::restore_backup()
+        win::restore_backup(&app)
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = app;
         Err("Non pris en charge sur cette plateforme.".into())
     }
 }
 
 #[tauri::command]
-pub fn relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+pub fn kill_process_by_name(app: AppHandle, name: String) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win::kill_process(&app, &name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, name);
+        Err("Non pris en charge sur cette plateforme.".into())
+    }
+}
+
+#[tauri::command]
+pub fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         win::relaunch_elevated(app)

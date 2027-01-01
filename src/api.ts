@@ -83,6 +83,17 @@ export interface PowerValuesDto {
   cpu_max_ac: number | null;
   cpu_min_dc: number | null;
   cpu_max_dc: number | null;
+  boost_ac: number | null;
+  boost_dc: number | null;
+}
+
+export interface BatteryHardwareDto {
+  model: string | null;
+  manufacturer: string | null;
+  design_capacity_mwh: number | null;
+  full_charge_mwh: number | null;
+  health_percent: number | null;
+  cycle_count: number | null;
 }
 
 export interface SystemDetailsDto {
@@ -91,6 +102,7 @@ export interface SystemDetailsDto {
   on_ac: boolean | null;
   remaining_minutes: number | null;
   battery_saver_active: boolean;
+  battery_hw: BatteryHardwareDto | null;
   active_scheme: string | null;
   active_scheme_guid: string | null;
   schemes: PowerSchemeDto[];
@@ -98,6 +110,10 @@ export interface SystemDetailsDto {
   sleep_blockers: string[];
   is_elevated: boolean;
   can_restore: boolean;
+  backup_scheme_name: string | null;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_percent: number;
 }
 
 export interface ProcessInfoDto {
@@ -105,6 +121,14 @@ export interface ProcessInfoDto {
   count: number;
   cpu_percent: number;
   memory_mb: number;
+}
+
+export interface LiveActivityDto {
+  total_cpu_percent: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_percent: number;
+  processes: ProcessInfoDto[];
 }
 
 export function scan(): Promise<StatusDto> {
@@ -127,8 +151,8 @@ export function getSystemDetails(): Promise<SystemDetailsDto> {
   return invoke<SystemDetailsDto>("get_system_details");
 }
 
-export function getTopProcesses(): Promise<ProcessInfoDto[]> {
-  return invoke<ProcessInfoDto[]>("get_top_processes");
+export function getLiveActivity(): Promise<LiveActivityDto> {
+  return invoke<LiveActivityDto>("get_live_activity");
 }
 
 export function setPowerScheme(guid: string): Promise<void> {
@@ -142,6 +166,8 @@ export function applyPowerTweaks(params: {
   sleepDcMin: number;
   cpuMaxAc: number;
   cpuMaxDc: number;
+  boostAc: number;
+  boostDc: number;
 }): Promise<void> {
   return invoke<void>("apply_power_tweaks", {
     displayAcMin: params.displayAcMin,
@@ -150,11 +176,17 @@ export function applyPowerTweaks(params: {
     sleepDcMin: params.sleepDcMin,
     cpuMaxAc: params.cpuMaxAc,
     cpuMaxDc: params.cpuMaxDc,
+    boostAc: params.boostAc,
+    boostDc: params.boostDc,
   });
 }
 
 export function restorePowerSnapshot(): Promise<void> {
   return invoke<void>("restore_power_snapshot");
+}
+
+export function killProcessByName(name: string): Promise<void> {
+  return invoke<void>("kill_process_by_name", { name });
 }
 
 export function relaunchAsAdmin(): Promise<void> {
