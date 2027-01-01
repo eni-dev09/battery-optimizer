@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 export type Risk = "safe" | "moderate";
 
 export interface SettingDto {
@@ -66,7 +68,21 @@ export interface LogEventDto {
   error: string | null;
 }
 
-import { invoke } from "@tauri-apps/api/core";
+export interface SystemDetailsDto {
+  battery_present: boolean;
+  capacity_percent: number | null;
+  on_ac: boolean | null;
+  remaining_minutes: number | null;
+  battery_saver_active: boolean;
+  active_scheme: string | null;
+  sleep_blockers: string[];
+  is_elevated: boolean;
+}
+
+export interface ProcessInfoDto {
+  name: string;
+  cpu_percent: number;
+}
 
 export function scan(): Promise<StatusDto> {
   return invoke<StatusDto>("scan");
@@ -82,4 +98,12 @@ export function rollback(): Promise<RollbackResultDto> {
 
 export function getLogs(limit = 200): Promise<LogEventDto[]> {
   return invoke<LogEventDto[]>("get_logs", { limit });
+}
+
+export function getSystemDetails(): Promise<SystemDetailsDto> {
+  return invoke<SystemDetailsDto>("get_system_details");
+}
+
+export function getTopProcesses(): Promise<ProcessInfoDto[]> {
+  return invoke<ProcessInfoDto[]>("get_top_processes");
 }

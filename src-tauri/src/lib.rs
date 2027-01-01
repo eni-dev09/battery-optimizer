@@ -1,3 +1,4 @@
+mod diagnostics;
 pub mod commands;
 pub mod journal;
 pub mod platform;
@@ -18,6 +19,8 @@ pub fn run() {
             commands::apply,
             commands::rollback,
             commands::get_logs
+	    diagnostics::get_system_details,
+	    diagnostics::get_top_processes,
         ])
         .run(tauri::generate_context!())
         .expect("Erreur lors du démarrage de l'application");
