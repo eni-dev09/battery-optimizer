@@ -407,7 +407,9 @@ mod win {
         let full = extract_xml_tag(section, "FullChargeCapacity").and_then(|v| v.parse::<u32>().ok());
         let cycles = extract_xml_tag(section, "CycleCount").and_then(|v| v.parse::<u32>().ok());
         let health = match (design, full) {
-            (Some(d), Some(f)) if d > 0 => Some(((f as f64 / d as f64) * 100.0).round().clamp(0.0, 100.0) as u8),
+            (Some(d), Some(f)) if d > 0 => {
+                Some(((f as f64 / d as f64) * 100.0).round().clamp(0.0, 100.0) as u8)
+            }
             _ => None,
         };
 
@@ -455,7 +457,6 @@ mod win {
     }
 
     fn read_current_values() -> PowerValuesDto {
-        // /qh lit aussi les réglages masqués (ex: CPU Max ou Turbo Boost sur Razer Cortex)
         let text = hidden_cmd("powercfg")
             .args(["/qh", "SCHEME_CURRENT"])
             .output()
@@ -633,21 +634,19 @@ mod win {
         cpu_max_dc: u32,
         boost_ac: u32,
         boost_dc: u32,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let t0 = Instant::now();
         let before_vals = ensure_backup_on_disk(app).map(|(_, v)| v);
         let before_summary = before_vals
             .map(|v| {
                 format!(
-                    "écran {}/{}m, veille {}/{}m, CPU {}/{}%, boost {}/{}",
+                    "écran {}/{}m, veille {}/{}m, CPU {}/{}%",
                     v.display_ac_min.unwrap_or(0),
                     v.display_dc_min.unwrap_or(0),
                     v.sleep_ac_min.unwrap_or(0),
                     v.sleep_dc_min.unwrap_or(0),
                     v.cpu_max_ac.unwrap_or(100),
-                    v.cpu_max_dc.unwrap_or(100),
-                    v.boost_ac.unwrap_or(2),
-                    v.boost_dc.unwrap_or(2)
+                    v.cpu_max_dc.unwrap_or(100)
                 )
             })
             .unwrap_or_else(|| "—".into());
@@ -662,7 +661,7 @@ mod win {
         let b_dc_v = boost_dc.min(6);
 
         let after_summary = format!(
-            "écran {disp_ac}/{disp_dc}m, veille {sleep_ac}/{sleep_dc}m, CPU {cpu_ac_v}/{cpu_dc_v}%, boost {b_ac_v}/{b_dc_v}"
+            "écran {disp_ac}/{disp_dc}m, veille {sleep_ac}/{sleep_dc}m, CPU {cpu_ac_v}/{cpu_dc_v}%"
         );
 
         let disp_ac_s = (disp_ac * 60).to_string();
@@ -674,42 +673,54 @@ mod win {
         let b_ac = b_ac_v.to_string();
         let b_dc = b_dc_v.to_string();
 
-        let cmds: Vec<[&str; 5]> = vec![
-            ["/setacvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &disp_ac_s],
-            ["/setdcvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &disp_dc_s],
-            ["/setacvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sleep_ac_s],
-            ["/setdcvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sleep_dc_s],
-            ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_ac],
-            ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_dc],
-            ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_ac],
-            ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_dc],
+        let cmds: Vec<(&str, [&str; 5])> = vec![
+            ("Écran secteur", ["/setacvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &disp_ac_s]),
+            ("Écran batterie", ["/setdcvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &disp_dc_s]),
+            ("Veille secteur", ["/setacvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sleep_ac_s]),
+            ("Veille batterie", ["/setdcvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sleep_dc_s]),
+            ("CPU Max secteur", ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_ac]),
+            ("CPU Max batterie", ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cpu_dc]),
+            ("Turbo Boost secteur", ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_ac]),
+            ("Turbo Boost batterie", ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &b_dc]),
         ];
 
-        for args in cmds {
+        let mut applied = 0u32;
+        let mut skipped = Vec::new();
+        let mut last_err = String::new();
+
+        for (label, args) in cmds {
             let out = hidden_cmd("powercfg")
                 .args(args)
                 .output()
                 .map_err(|e| format!("Erreur powercfg : {e}"))?;
-            if !out.status.success() {
-                let err = decode_cp850(&out.stderr).trim().to_string();
-                let msg = if err.is_empty() {
-                    "Échec de modification (droits administrateur requis ?)".into()
-                } else {
-                    err
-                };
-                write_journal(
-                    app,
-                    "power_tweaks",
-                    Some("tweaks"),
-                    Some("powercfg"),
-                    Some(before_summary),
-                    Some(after_summary),
-                    "failed",
-                    t0.elapsed().as_millis() as u64,
-                    Some(msg.clone()),
-                );
-                return Err(msg);
+            if out.status.success() {
+                applied += 1;
+            } else {
+                last_err = decode_cp850(&out.stderr).trim().to_string();
+                skipped.push(label);
             }
+        }
+
+        let ms = t0.elapsed().as_millis() as u64;
+
+        if applied == 0 {
+            let msg = if last_err.is_empty() {
+                "Aucun réglage n'a pu être appliqué (droits administrateur requis ?)".to_string()
+            } else {
+                last_err
+            };
+            write_journal(
+                app,
+                "power_tweaks",
+                Some("tweaks"),
+                Some("powercfg"),
+                Some(before_summary),
+                Some(after_summary),
+                "failed",
+                ms,
+                Some(msg.clone()),
+            );
+            return Err(msg);
         }
 
         let _ = hidden_cmd("powercfg")
@@ -724,10 +735,18 @@ mod win {
             Some(before_summary),
             Some(after_summary),
             "applied",
-            t0.elapsed().as_millis() as u64,
+            ms,
             None,
         );
-        Ok(())
+
+        if skipped.is_empty() {
+            Ok("Paramètres appliqués et journalisés. Sauvegarde persistante enregistrée.".into())
+        } else {
+            Ok(format!(
+                "{applied} réglage(s) appliqué(s) (non supporté(s) sur ce schéma/PC : {}).",
+                skipped.join(", ")
+            ))
+        }
     }
 
     pub fn restore_backup(app: &AppHandle) -> Result<(), String> {
@@ -764,46 +783,50 @@ mod win {
         }
 
         let v = backup.values;
-        if let (Some(da), Some(dd), Some(sa), Some(sd), Some(ca), Some(cd)) = (
+        if let (Some(da), Some(dd), Some(sa), Some(sd)) = (
             v.display_ac_min,
             v.display_dc_min,
             v.sleep_ac_min,
             v.sleep_dc_min,
-            v.cpu_max_ac,
-            v.cpu_max_dc,
         ) {
             let da_s = (da * 60).to_string();
             let dd_s = (dd * 60).to_string();
             let sa_s = (sa * 60).to_string();
             let sd_s = (sd * 60).to_string();
-            let ca_s = ca.to_string();
-            let cd_s = cd.to_string();
 
             let cmds = [
                 ["/setacvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &da_s],
                 ["/setdcvalueindex", "SCHEME_CURRENT", SUB_DISPLAY, SET_DISPLAY, &dd_s],
                 ["/setacvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sa_s],
                 ["/setdcvalueindex", "SCHEME_CURRENT", SUB_SLEEP, SET_SLEEP, &sd_s],
-                ["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &ca_s],
-                ["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cd_s],
             ];
             for args in cmds {
                 let _ = hidden_cmd("powercfg").args(args).output();
             }
-            if let (Some(ba), Some(bd)) = (v.boost_ac, v.boost_dc) {
-                let ba_s = ba.to_string();
-                let bd_s = bd.to_string();
-                let _ = hidden_cmd("powercfg")
-                    .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &ba_s])
-                    .output();
-                let _ = hidden_cmd("powercfg")
-                    .args(["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &bd_s])
-                    .output();
-            }
+        }
+        if let (Some(ca), Some(cd)) = (v.cpu_max_ac, v.cpu_max_dc) {
+            let ca_s = ca.to_string();
+            let cd_s = cd.to_string();
             let _ = hidden_cmd("powercfg")
-                .args(["/setactive", "SCHEME_CURRENT"])
+                .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &ca_s])
+                .output();
+            let _ = hidden_cmd("powercfg")
+                .args(["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_MAX, &cd_s])
                 .output();
         }
+        if let (Some(ba), Some(bd)) = (v.boost_ac, v.boost_dc) {
+            let ba_s = ba.to_string();
+            let bd_s = bd.to_string();
+            let _ = hidden_cmd("powercfg")
+                .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &ba_s])
+                .output();
+            let _ = hidden_cmd("powercfg")
+                .args(["/setdcvalueindex", "SCHEME_CURRENT", SUB_CPU, SET_CPU_BOOST, &bd_s])
+                .output();
+        }
+        let _ = hidden_cmd("powercfg")
+            .args(["/setactive", "SCHEME_CURRENT"])
+            .output();
 
         if let Ok(_guard) = backup_mutex().lock() {
             if let Some(path) = backup_path(app) {
@@ -1133,7 +1156,7 @@ pub fn apply_power_tweaks(
     cpu_max_dc: u32,
     boost_ac: u32,
     boost_dc: u32,
-) -> Result<(), String> {
+) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         win::apply_tweaks(

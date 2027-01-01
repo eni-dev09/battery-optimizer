@@ -1,6 +1,6 @@
 [package]
 name = "battery-optimizer"
-version = "0.2.0"
+version = "0.3.0"
 description = "Optimiseur de batterie et d'énergie Windows/macOS"
 license = "MIT"
 edition = "2021"

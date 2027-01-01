@@ -109,7 +109,6 @@ export default function App() {
     };
   }, [refreshAll]);
 
-  // Auto-refresh 3s quand l'onglet Activité est ouvert
   useEffect(() => {
     if (tab !== "activity" || !liveAuto) return;
     const id = window.setInterval(() => {
@@ -135,7 +134,7 @@ export default function App() {
     setBusy(true);
     setNotice(null);
     try {
-      await applyPowerTweaks({
+      const msg = await applyPowerTweaks({
         displayAcMin: dispAc,
         displayDcMin: dispDc,
         sleepAcMin: sleepAc,
@@ -148,10 +147,7 @@ export default function App() {
       if ((status?.plan.actions.length ?? 0) > 0) {
         await applyCore().catch(() => null);
       }
-      setNotice({
-        kind: "ok",
-        text: "Paramètres appliqués et journalisés. Sauvegarde persistante enregistrée.",
-      });
+      setNotice({ kind: "ok", text: msg });
       await refreshAll(true);
     } catch (err) {
       setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });

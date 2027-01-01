@@ -168,8 +168,8 @@ export function applyPowerTweaks(params: {
   cpuMaxDc: number;
   boostAc: number;
   boostDc: number;
-}): Promise<void> {
-  return invoke<void>("apply_power_tweaks", {
+}): Promise<string> {
+  return invoke<string>("apply_power_tweaks", {
     displayAcMin: params.displayAcMin,
     displayDcMin: params.displayDcMin,
     sleepAcMin: params.sleepAcMin,
