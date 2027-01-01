@@ -21,6 +21,12 @@ pub fn run() {
             commands::get_logs,
 	    diagnostics::get_system_details,
 	    diagnostics::get_top_processes,
+	    diagnostics::get_system_details,
+            diagnostics::get_top_processes,
+            diagnostics::set_power_scheme,
+            diagnostics::apply_power_tweaks,
+            diagnostics::restore_power_snapshot,
+            diagnostics::relaunch_as_admin,
         ])
         .run(tauri::generate_context!())
         .expect("Erreur lors du démarrage de l'application");
