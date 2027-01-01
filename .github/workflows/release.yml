@@ -5,6 +5,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build (${{ matrix.artifact }})
@@ -22,7 +25,7 @@ jobs:
           - platform: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-arm64
-          - platform: macos-13
+          - platform: macos-15-intel
             target: x86_64-apple-darwin
             artifact: macos-x64
           - platform: ubuntu-latest
@@ -70,5 +73,6 @@ jobs:
       - name: Vérifier ou créer la release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release view "${{ github.ref_name }}" || gh release create "${{ github.ref_name }}" --title "Battery Optimizer ${{ github.ref_name }}" --notes "Optimiseur d'autonomie portable sûr et réversible."
