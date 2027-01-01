@@ -18,7 +18,7 @@ pub fn run() {
             commands::scan,
             commands::apply,
             commands::rollback,
-            commands::get_logs
+            commands::get_logs,
 	    diagnostics::get_system_details,
 	    diagnostics::get_top_processes,
         ])
