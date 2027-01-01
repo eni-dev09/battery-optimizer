@@ -1,62 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  apply as applyOptimizations,
+  apply as applyCore,
+  applyPowerTweaks,
   getLogs,
   getSystemDetails,
   getTopProcesses,
-  rollback as rollbackOptimizations,
+  relaunchAsAdmin,
+  restorePowerSnapshot,
+  rollback as rollbackCore,
   scan,
-  type ApplyResultDto,
-  type EntryDto,
+  setPowerScheme,
   type LogEventDto,
   type ProcessInfoDto,
   type StatusDto,
   type SystemDetailsDto,
 } from "./api";
 
-type ConfirmKind = "apply" | "rollback" | null;
+type Tab = "power" | "activity" | "logs";
 
-function kindLabel(kind: string): string {
-  switch (kind) {
-    case "applied":
-      return "Appliqué";
-    case "skipped":
-      return "Ignoré";
-    case "failed":
-      return "Échec";
-    case "rolled_back":
-      return "Annulé";
-    default:
-      return kind;
-  }
-}
-
-function kindClass(kind: string): string {
-  switch (kind) {
-    case "applied":
-      return "applied";
-    case "skipped":
-      return "skipped";
-    case "failed":
-      return "failed";
-    case "rolled_back":
-      return "rolled-back";
-    default:
-      return "";
-  }
-}
-
-function platformLabel(platform: string): string {
-  switch (platform) {
-    case "windows":
-      return "Windows";
-    case "macos":
-      return "macOS";
-    case "linux":
-      return "Linux";
-    default:
-      return platform;
-  }
+function formatDuration(minutes: number | null): string {
+  if (minutes == null || minutes <= 0) return "—";
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h > 0 ? `${h}h ${m.toString().padStart(2, "0")}` : `${m} min`;
 }
 
 function formatDate(iso: string): string {
@@ -64,327 +30,453 @@ function formatDate(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString("fr-FR");
 }
 
-function formatDuration(minutes: number | null): string {
-  if (minutes == null || minutes <= 0) return "—";
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  return h > 0 ? `${h}h ${m.toString().padStart(2, "0")}min` : `${m} min`;
+function formatMem(mb: number): string {
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} Go` : `${mb} Mo`;
 }
 
 export default function App() {
+  const [tab, setTab] = useState<Tab>("power");
   const [status, setStatus] = useState<StatusDto | null>(null);
   const [details, setDetails] = useState<SystemDetailsDto | null>(null);
   const [processes, setProcesses] = useState<ProcessInfoDto[] | null>(null);
-  const [result, setResult] = useState<ApplyResultDto | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const [warning, setWarning] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [canRollback, setCanRollback] = useState(false);
-  const [confirmKind, setConfirmKind] = useState<ConfirmKind>(null);
-
   const [logs, setLogs] = useState<LogEventDto[] | null>(null);
-  const [logsError, setLogsError] = useState<string | null>(null);
-  const [logsLoading, setLogsLoading] = useState(false);
-  const [logFilter, setLogFilter] = useState<string>("all");
+  const [logFilter, setLogFilter] = useState("all");
 
-  const loadLogs = useCallback(async () => {
-    setLogsLoading(true);
-    setLogsError(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  // Valeurs éditables des réglages Windows
+  const [dispAc, setDispAc] = useState(10);
+  const [dispDc, setDispDc] = useState(5);
+  const [sleepAc, setSleepAc] = useState(30);
+  const [sleepDc, setSleepDc] = useState(10);
+  const [cpuAc, setCpuAc] = useState(100);
+  const [cpuDc, setCpuDc] = useState(80);
+
+  const refreshAll = useCallback(async (keepNotice = false) => {
+    setBusy(true);
+    if (!keepNotice) setNotice(null);
     try {
-      setLogs(await getLogs(200));
+      const [s, d] = await Promise.all([scan(), getSystemDetails()]);
+      setStatus(s);
+      setDetails(d);
+      if (d.current_values.display_ac_min != null) setDispAc(d.current_values.display_ac_min);
+      if (d.current_values.display_dc_min != null) setDispDc(d.current_values.display_dc_min);
+      if (d.current_values.sleep_ac_min != null) setSleepAc(d.current_values.sleep_ac_min);
+      if (d.current_values.sleep_dc_min != null) setSleepDc(d.current_values.sleep_dc_min);
+      if (d.current_values.cpu_max_ac != null) setCpuAc(d.current_values.cpu_max_ac);
+      if (d.current_values.cpu_max_dc != null) setCpuDc(d.current_values.cpu_max_dc);
     } catch (err) {
-      setLogsError(err instanceof Error ? err.message : String(err));
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setLogsLoading(false);
+      setBusy(false);
     }
+
+    getLogs(200).then(setLogs).catch(() => setLogs([]));
+    getTopProcesses().then(setProcesses).catch(() => setProcesses([]));
   }, []);
 
-  const load = useCallback(
-    async (preserveBanner = false) => {
-      setBusy(true);
-      setError(null);
-      if (!preserveBanner) {
-        setResult(null);
-        setMessage(null);
-        setWarning(null);
-      }
-      try {
-        const [scanData, sysDetails] = await Promise.all([scan(), getSystemDetails()]);
-        setStatus(scanData);
-        setDetails(sysDetails);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-        await loadLogs();
-      }
-
-      // Chargement non bloquant des processus consommateurs
-      getTopProcesses()
-        .then(setProcesses)
-        .catch(() => setProcesses([]));
-    },
-    [loadLogs],
-  );
-
   useEffect(() => {
-    void load();
-  }, [load]);
+    void refreshAll();
+  }, [refreshAll]);
 
-  const actions = status?.plan.actions ?? [];
-  const hasActions = actions.length > 0;
-  const settingsCount = actions.reduce((total, action) => total + action.settings.length, 0);
-
-  const executeApply = async () => {
-    setConfirmKind(null);
+  const handleSwitchScheme = async (guid: string, name: string) => {
     setBusy(true);
-    setError(null);
-    setWarning(null);
+    setNotice(null);
     try {
-      const res = await applyOptimizations();
-      setResult(res);
-      setMessage(res.message);
-      setWarning(res.journal_warning ? `Journal non écrit : ${res.journal_warning}` : null);
-      if (res.entries.some((e) => e.kind === "applied")) {
-        setCanRollback(true);
+      await setPowerScheme(guid);
+      setNotice({ kind: "ok", text: `Schéma activé : ${name}` });
+      await refreshAll(true);
+    } catch (err) {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      setBusy(false);
+    }
+  };
+
+  const handleApplyTweaks = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await applyPowerTweaks({
+        displayAcMin: dispAc,
+        displayDcMin: dispDc,
+        sleepAcMin: sleepAc,
+        sleepDcMin: sleepDc,
+        cpuMaxAc: cpuAc,
+        cpuMaxDc: cpuDc,
+      });
+      if ((status?.plan.actions.length ?? 0) > 0) {
+        await applyCore().catch(() => null);
       }
-      await load(true);
+      setNotice({
+        kind: "ok",
+        text: "Paramètres d'alimentation appliqués. Sauvegarde enregistrée pour restauration.",
+      });
+      await refreshAll(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      void loadLogs();
-    } finally {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
       setBusy(false);
     }
   };
 
-  const executeRollback = async () => {
-    setConfirmKind(null);
+  const handlePresetEco = () => {
+    setDispAc(10);
+    setDispDc(3);
+    setSleepAc(20);
+    setSleepDc(10);
+    setCpuAc(90);
+    setCpuDc(75);
+  };
+
+  const handleRestore = async () => {
     setBusy(true);
-    setError(null);
-    setWarning(null);
+    setNotice(null);
     try {
-      const res = await rollbackOptimizations();
-      setMessage(`${res.restored} réglage(s) restauré(s).`);
-      setWarning(res.journal_warning ? `Journal non écrit : ${res.journal_warning}` : null);
-      setCanRollback(false);
-      await load(true);
+      await restorePowerSnapshot();
+      await rollbackCore().catch(() => null);
+      setNotice({ kind: "ok", text: "Configuration initiale restaurée." });
+      await refreshAll(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      void loadLogs();
-    } finally {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
       setBusy(false);
     }
   };
 
-  // Fusionne la sonde native rapide et la télémétrie batterie-core
-  const batteryPresent = details?.battery_present || status?.battery.present || false;
-  const capacityPct = details?.capacity_percent ?? status?.battery.capacity_percent ?? null;
-  const healthPct = status?.battery.health_percent ?? null;
-  const powerLabel =
-    details?.on_ac === true
-      ? "Secteur (AC)"
-      : details?.on_ac === false
-        ? "Sur batterie"
-        : status?.power_source ?? "inconnue";
+  const handleElevate = async () => {
+    try {
+      await relaunchAsAdmin();
+    } catch (err) {
+      setNotice({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
 
+  const cv = details?.current_values;
   const visibleLogs = (logs ?? []).filter(
-    (log) => logFilter === "all" || log.result === logFilter || log.level === logFilter,
+    (l) => logFilter === "all" || l.result === logFilter || l.level === logFilter,
   );
 
   return (
-    <div className="app">
-      <header className="header">
-        <div>
-          <h1>Battery Optimizer</h1>
-          <p className="subtitle">
-            {status
-              ? `${platformLabel(status.platform)} · Alimentation : ${powerLabel}`
-              : "Analyse de la machine…"}
-            {details?.active_scheme ? ` · Schéma : ${details.active_scheme}` : ""}
-          </p>
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-dot" />
+          <div>
+            <div className="brand-name">Battery Optimizer</div>
+            <div className="brand-sub">Gestion d’énergie</div>
+          </div>
         </div>
-        <div className="header-actions">
-          {details && (
-            <span className={`badge ${details.is_elevated ? "safe" : "moderate"}`}>
-              {details.is_elevated ? "Administrateur" : "Droits limités"}
-            </span>
-          )}
-          <button className="ghost" onClick={() => void load()} disabled={busy}>
-            {busy ? "Analyse…" : "Analyser"}
+
+        <nav className="nav" aria-label="Navigation">
+          <button
+            className={`nav-btn ${tab === "power" ? "active" : ""}`}
+            onClick={() => setTab("power")}
+          >
+            Alimentation & Profils
           </button>
-        </div>
-      </header>
+          <button
+            className={`nav-btn ${tab === "activity" ? "active" : ""}`}
+            onClick={() => setTab("activity")}
+          >
+            Activité CPU & Veille
+          </button>
+          <button
+            className={`nav-btn ${tab === "logs" ? "active" : ""}`}
+            onClick={() => setTab("logs")}
+          >
+            Journal ({logs?.length ?? 0})
+          </button>
+        </nav>
 
-      {details && !details.is_elevated && status?.platform === "windows" && (
-        <div className="banner warning" role="alert">
-          Application lancée sans droits administrateur : la lecture fonctionne, mais certains
-          réglages système (schéma d’alimentation, CPU) nécessitent « Exécuter en tant
-          qu’administrateur ».
-        </div>
-      )}
+        <div className="sidebar-foot">
+          <div className="sys-line">
+            <span>Alimentation</span>
+            <strong>
+              {details?.on_ac === true
+                ? "Secteur (AC)"
+                : details?.on_ac === false
+                  ? "Batterie"
+                  : "Inconnue"}
+            </strong>
+          </div>
+          <div className="sys-line">
+            <span>Batterie</span>
+            <strong>
+              {details?.battery_present && details.capacity_percent != null
+                ? `${details.capacity_percent}% (${formatDuration(details.remaining_minutes)})`
+                : "Aucune (PC fixe)"}
+            </strong>
+          </div>
+          <div className="sys-line">
+            <span>Privilèges</span>
+            <strong>{details?.is_elevated ? "Administrateur" : "Standard"}</strong>
+          </div>
 
-      {error && (
-        <div className="banner error" role="alert">
-          {error}
+          {details && !details.is_elevated && status?.platform === "windows" && (
+            <button className="btn btn-outline full" onClick={() => void handleElevate()}>
+              Relancer en admin
+            </button>
+          )}
         </div>
-      )}
-      {warning && (
-        <div className="banner warning" role="alert">
-          {warning}
-        </div>
-      )}
-      {message && (
-        <div className="banner success" role="status">
-          {message}
-        </div>
-      )}
+      </aside>
 
-      {status && (
-        <section className="grid">
-          <div className="card battery">
-            <h2>Batterie & Énergie</h2>
-            <div className="battery-value">
-              {batteryPresent && capacityPct != null ? `${capacityPct}%` : "Secteur / Fixe"}
-            </div>
+      <main className="workspace">
+        <header className="topbar">
+          <div>
+            <h1>
+              {tab === "power"
+                ? "Alimentation & Profils"
+                : tab === "activity"
+                  ? "Activité CPU & Blocages de veille"
+                  : "Journal des opérations"}
+            </h1>
             <p className="muted">
-              {batteryPresent ? (
-                <>
-                  Autonomie restante : <strong>{formatDuration(details?.remaining_minutes ?? null)}</strong>
-                  {" · "}Santé : <strong>{healthPct != null ? `${healthPct}%` : "—"}</strong>
-                  {details?.battery_saver_active ? " · Économiseur Windows actif" : ""}
-                </>
-              ) : (
-                "Aucune batterie détectée sur cet appareil (PC fixe ou batterie désactivée)."
-              )}
+              Schéma actif : <strong>{details?.active_scheme ?? "—"}</strong>
             </p>
           </div>
-
-          <div className="card summary">
-            <h2>Optimisations</h2>
-            <div className="summary-value">{actions.length}</div>
-            <p className="muted">action(s) proposée(s) actuellement</p>
-          </div>
-        </section>
-      )}
-
-      <section className="grid-equal">
-        <div className="card">
-          <h2>Processus les plus actifs</h2>
-          {processes === null ? (
-            <p className="muted small">Mesure en cours…</p>
-          ) : processes.length === 0 ? (
-            <p className="muted small">Aucun processus mesuré.</p>
-          ) : (
-            <ul className="compact-list">
-              {processes.map((p, i) => (
-                <li key={`${p.name}-${i}`} className="compact-item">
-                  <span>{p.name}</span>
-                  <code className="chip">{p.cpu_percent} s CPU</code>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div className="card">
-          <h2>Blocages de mise en veille</h2>
-          {!details ? (
-            <p className="muted small">Analyse…</p>
-          ) : details.sleep_blockers.length === 0 ? (
-            <p className="muted small">Aucun programme ou périphérique ne bloque la veille.</p>
-          ) : (
-            <ul className="compact-list">
-              {details.sleep_blockers.map((b, i) => (
-                <li key={i} className="compact-item">
-                  <code className="chip">{b}</code>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </section>
-
-      <section className="actions">
-        <div className="actions-header">
-          <h2>Actions proposées</h2>
-          <div className="actions-buttons">
-            <button
-              className="primary"
-              onClick={() => setConfirmKind("apply")}
-              disabled={busy || !hasActions}
-            >
-              {busy ? "Traitement…" : "Appliquer les optimisations"}
-            </button>
-            <button
-              className="ghost"
-              onClick={() => setConfirmKind("rollback")}
-              disabled={busy || !canRollback}
-            >
-              Annuler (rollback)
+          <div className="topbar-actions">
+            {details?.can_restore && (
+              <button className="btn btn-outline" onClick={() => void handleRestore()} disabled={busy}>
+                Restaurer l’initial
+              </button>
+            )}
+            <button className="btn btn-outline" onClick={() => void refreshAll()} disabled={busy}>
+              {busy ? "Actualisation…" : "Actualiser"}
             </button>
           </div>
-        </div>
+        </header>
 
-        {!status ? (
-          <p className="muted">Chargement…</p>
-        ) : actions.length === 0 ? (
-          <p className="muted">Aucune action à proposer pour l’état actuel de cette machine.</p>
-        ) : (
-          <ul className="action-list">
-            {actions.map((action) => (
-              <li key={action.id} className="action-card">
-                <div className="action-top">
-                  <h3>{action.title}</h3>
-                  <span className={`badge ${action.risk}`}>
-                    {action.risk === "safe" ? "Sûr" : "Modéré"}
-                  </span>
-                  {action.reversible && <span className="badge neutral">Réversible</span>}
-                </div>
-                <p className="muted">{action.description}</p>
-                <div className="settings">
-                  {action.settings.map((setting) => (
-                    <code key={setting.key} className="chip">
-                      {setting.key} = {setting.value}
-                    </code>
-                  ))}
-                </div>
-              </li>
-            ))}
-          </ul>
+        {notice && (
+          <div className={`alert ${notice.kind === "err" ? "alert-err" : "alert-ok"}`}>
+            {notice.text}
+          </div>
         )}
-      </section>
 
-      {result && (
-        <section className="card result">
-          <h2>Résultat de l'application</h2>
-          <ul className="result-list">
-            {result.entries.map((entry: EntryDto, index: number) => (
-              <li
-                key={`${entry.action_id}-${entry.key}-${index}`}
-                className={`result-item ${kindClass(entry.kind)}`}
-              >
-                <span className="result-kind">{kindLabel(entry.kind)}</span>
-                <span className="muted">
-                  {entry.action_id} · {entry.key}
+        {tab === "power" && (
+          <div className="content-stack">
+            <section className="kpi-row">
+              <div className="panel kpi">
+                <span className="kpi-label">Extinction écran</span>
+                <strong className="kpi-val">
+                  {cv?.display_ac_min != null ? `${cv.display_ac_min} min` : "—"}
+                </strong>
+                <span className="kpi-sub">
+                  Batterie : {cv?.display_dc_min != null ? `${cv.display_dc_min} min` : "—"}
                 </span>
-                <span className="detail">{entry.detail}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">Mise en veille</span>
+                <strong className="kpi-val">
+                  {cv?.sleep_ac_min != null
+                    ? cv.sleep_ac_min === 0
+                      ? "Jamais"
+                      : `${cv.sleep_ac_min} min`
+                    : "—"}
+                </strong>
+                <span className="kpi-sub">
+                  Batterie :{" "}
+                  {cv?.sleep_dc_min != null
+                    ? cv.sleep_dc_min === 0
+                      ? "Jamais"
+                      : `${cv.sleep_dc_min} min`
+                    : "—"}
+                </span>
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">CPU Min / Max (Secteur)</span>
+                <strong className="kpi-val">
+                  {cv?.cpu_min_ac ?? "—"}% / {cv?.cpu_max_ac ?? "—"}%
+                </strong>
+                <span className="kpi-sub">
+                  Batterie : {cv?.cpu_min_dc ?? "—"}% / {cv?.cpu_max_dc ?? "—"}%
+                </span>
+              </div>
+              <div className="panel kpi">
+                <span className="kpi-label">Blocages veille</span>
+                <strong className="kpi-val">{details?.sleep_blockers.length ?? 0}</strong>
+                <span className="kpi-sub">requête(s) active(s)</span>
+              </div>
+            </section>
 
-      <section className="card journal" aria-labelledby="journal-title">
-        <div className="actions-header">
-          <h2 id="journal-title">Journal</h2>
-          <div className="actions-buttons">
-            <label className="muted small">
-              Filtre{" "}
+            <section className="two-col">
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Schémas d’alimentation Windows</h2>
+                </div>
+                {!details || details.schemes.length === 0 ? (
+                  <p className="muted">Aucun schéma détecté.</p>
+                ) : (
+                  <ul className="scheme-list">
+                    {details.schemes.map((sc) => (
+                      <li key={sc.guid} className={`scheme-row ${sc.active ? "is-active" : ""}`}>
+                        <div>
+                          <div className="scheme-name">{sc.name}</div>
+                          <div className="scheme-guid">{sc.guid}</div>
+                        </div>
+                        {sc.active ? (
+                          <span className="tag-active">Actif</span>
+                        ) : (
+                          <button
+                            className="btn btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleSwitchScheme(sc.guid, sc.name)}
+                          >
+                            Activer
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="panel">
+                <div className="panel-head">
+                  <h2>Réglages directs du schéma actif</h2>
+                  <button className="btn btn-sm" onClick={handlePresetEco} type="button">
+                    Préréglage Éco
+                  </button>
+                </div>
+
+                <div className="form-grid">
+                  <label className="field">
+                    <span>Écran secteur (min)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={240}
+                      value={dispAc}
+                      onChange={(e) => setDispAc(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Écran batterie (min)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={240}
+                      value={dispDc}
+                      onChange={(e) => setDispDc(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Veille secteur (min, 0=jamais)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={480}
+                      value={sleepAc}
+                      onChange={(e) => setSleepAc(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Veille batterie (min, 0=jamais)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={480}
+                      value={sleepDc}
+                      onChange={(e) => setSleepDc(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>CPU Max secteur (%)</span>
+                    <input
+                      type="number"
+                      min={30}
+                      max={100}
+                      value={cpuAc}
+                      onChange={(e) => setCpuAc(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>CPU Max batterie (%)</span>
+                    <input
+                      type="number"
+                      min={30}
+                      max={100}
+                      value={cpuDc}
+                      onChange={(e) => setCpuDc(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                <div className="panel-foot">
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void handleApplyTweaks()}
+                    disabled={busy}
+                  >
+                    {busy ? "Application…" : "Appliquer ces réglages"}
+                  </button>
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {tab === "activity" && (
+          <div className="content-stack">
+            <div className="panel">
+              <div className="panel-head">
+                <h2>Processus actifs (regroupés par application)</h2>
+              </div>
+              {processes === null ? (
+                <p className="muted">Mesure en cours…</p>
+              ) : processes.length === 0 ? (
+                <p className="muted">Aucune donnée processus disponible.</p>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Application</th>
+                      <th>Instances</th>
+                      <th>CPU temps réel</th>
+                      <th>Mémoire RAM</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {processes.map((p) => (
+                      <tr key={p.name}>
+                        <td>
+                          <strong>{p.name}</strong>
+                        </td>
+                        <td className="num">{p.count}</td>
+                        <td className="num">{p.cpu_percent.toFixed(1)} %</td>
+                        <td className="num">{formatMem(p.memory_mb)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="panel">
+              <div className="panel-head">
+                <h2>Blocages de mise en veille (powercfg /requests)</h2>
+              </div>
+              {!details || details.sleep_blockers.length === 0 ? (
+                <p className="muted">Aucun processus ou pilote ne bloque la mise en veille.</p>
+              ) : (
+                <ul className="blocker-list">
+                  {details.sleep_blockers.map((b, i) => (
+                    <li key={i}>
+                      <code>{b}</code>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+
+        {tab === "logs" && (
+          <div className="panel">
+            <div className="panel-head">
+              <h2>Événements enregistrés</h2>
               <select
+                className="select"
                 value={logFilter}
-                onChange={(event) => setLogFilter(event.target.value)}
-                aria-label="Filtrer le journal"
+                onChange={(e) => setLogFilter(e.target.value)}
               >
                 <option value="all">Tous</option>
                 <option value="applied">Appliqués</option>
@@ -392,96 +484,34 @@ export default function App() {
                 <option value="failed">Échecs</option>
                 <option value="rolled_back">Annulés</option>
               </select>
-            </label>
-            <button className="ghost" onClick={() => void loadLogs()} disabled={logsLoading}>
-              {logsLoading ? "Chargement…" : "Actualiser"}
-            </button>
-          </div>
-        </div>
-
-        {logsError ? (
-          <p className="banner error" role="alert">
-            Journal illisible : {logsError}
-          </p>
-        ) : logs === null ? (
-          <p className="muted">Chargement du journal…</p>
-        ) : visibleLogs.length === 0 ? (
-          <p className="muted">Aucun événement pour ce filtre.</p>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">Date</th>
-                  <th scope="col">Événement</th>
-                  <th scope="col">Réglage</th>
-                  <th scope="col">Avant → après</th>
-                  <th scope="col">Résultat</th>
-                  <th scope="col">Durée</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleLogs.map((log, index) => (
-                  <tr key={`${log.timestamp}-${index}`}>
-                    <td>{formatDate(log.timestamp)}</td>
-                    <td>{log.event}</td>
-                    <td>
-                      {log.action_id ?? "—"}
-                      {log.key ? ` · ${log.key}` : ""}
-                    </td>
-                    <td>
-                      {log.before ?? "—"} → {log.after ?? "—"}
-                    </td>
-                    <td>
-                      {log.error ? `${kindLabel(log.result)} : ${log.error}` : kindLabel(log.result)}
-                    </td>
-                    <td>{log.duration_ms} ms</td>
+            </div>
+            {visibleLogs.length === 0 ? (
+              <p className="muted">Aucun événement.</p>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Événement</th>
+                    <th>Détail</th>
+                    <th>Résultat</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {visibleLogs.map((l, idx) => (
+                    <tr key={`${l.timestamp}-${idx}`}>
+                      <td className="num">{formatDate(l.timestamp)}</td>
+                      <td>{l.event}</td>
+                      <td>{l.action_id ? `${l.action_id} · ${l.key ?? ""}` : "—"}</td>
+                      <td>{l.error ? `${l.result} (${l.error})` : l.result}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         )}
-      </section>
-
-      {confirmKind && (
-        <div className="modal-backdrop" role="presentation" onClick={() => setConfirmKind(null)}>
-          <div
-            className="modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="modal-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2 id="modal-title">
-              {confirmKind === "apply"
-                ? "Confirmer les optimisations"
-                : "Confirmer l'annulation (rollback)"}
-            </h2>
-            <p className="muted">
-              {confirmKind === "apply"
-                ? `Appliquer ${settingsCount} réglage(s) sur ${actions.length} action(s) ? Les valeurs précédentes sont conservées pendant cette session pour pouvoir revenir en arrière.`
-                : "Restaurer toutes les valeurs système modifiées pendant cette session ?"}
-            </p>
-            <div className="modal-actions">
-              <button className="ghost" onClick={() => setConfirmKind(null)}>
-                Annuler
-              </button>
-              <button
-                className="primary"
-                onClick={() => void (confirmKind === "apply" ? executeApply() : executeRollback())}
-              >
-                Confirmer
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <footer className="footer">
-        Optimisations standard et réversibles. Aucune modification du BIOS/firmware, d'undervolting
-        ou de services critiques. En cas de doute, utilisez « Annuler (rollback) ».
-      </footer>
+      </main>
     </div>
   );
 }

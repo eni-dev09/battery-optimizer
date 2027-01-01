@@ -68,6 +68,23 @@ export interface LogEventDto {
   error: string | null;
 }
 
+export interface PowerSchemeDto {
+  guid: string;
+  name: string;
+  active: boolean;
+}
+
+export interface PowerValuesDto {
+  display_ac_min: number | null;
+  display_dc_min: number | null;
+  sleep_ac_min: number | null;
+  sleep_dc_min: number | null;
+  cpu_min_ac: number | null;
+  cpu_max_ac: number | null;
+  cpu_min_dc: number | null;
+  cpu_max_dc: number | null;
+}
+
 export interface SystemDetailsDto {
   battery_present: boolean;
   capacity_percent: number | null;
@@ -75,13 +92,19 @@ export interface SystemDetailsDto {
   remaining_minutes: number | null;
   battery_saver_active: boolean;
   active_scheme: string | null;
+  active_scheme_guid: string | null;
+  schemes: PowerSchemeDto[];
+  current_values: PowerValuesDto;
   sleep_blockers: string[];
   is_elevated: boolean;
+  can_restore: boolean;
 }
 
 export interface ProcessInfoDto {
   name: string;
+  count: number;
   cpu_percent: number;
+  memory_mb: number;
 }
 
 export function scan(): Promise<StatusDto> {
@@ -106,4 +129,34 @@ export function getSystemDetails(): Promise<SystemDetailsDto> {
 
 export function getTopProcesses(): Promise<ProcessInfoDto[]> {
   return invoke<ProcessInfoDto[]>("get_top_processes");
+}
+
+export function setPowerScheme(guid: string): Promise<void> {
+  return invoke<void>("set_power_scheme", { guid });
+}
+
+export function applyPowerTweaks(params: {
+  displayAcMin: number;
+  displayDcMin: number;
+  sleepAcMin: number;
+  sleepDcMin: number;
+  cpuMaxAc: number;
+  cpuMaxDc: number;
+}): Promise<void> {
+  return invoke<void>("apply_power_tweaks", {
+    displayAcMin: params.displayAcMin,
+    displayDcMin: params.displayDcMin,
+    sleepAcMin: params.sleepAcMin,
+    sleepDcMin: params.sleepDcMin,
+    cpuMaxAc: params.cpuMaxAc,
+    cpuMaxDc: params.cpuMaxDc,
+  });
+}
+
+export function restorePowerSnapshot(): Promise<void> {
+  return invoke<void>("restore_power_snapshot");
+}
+
+export function relaunchAsAdmin(): Promise<void> {
+  return invoke<void>("relaunch_as_admin");
 }
